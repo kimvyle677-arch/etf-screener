@@ -1,5 +1,5 @@
 """
-A股ETF低估值筛选器 v3.4
+A股ETF低估值筛选器 v3.5
 PE数据来源（三层）：
 1. 中证指数官网 indexCsiDsPe API（沪深300/中证500/中证1000/上证50/中证A500/科创50/中证红利/上证红利）
 2. 蛋卷估值 API danjuanfunds.com/djapi/index_eva/dj（创业板指，直接返回pe_percentile）
@@ -402,6 +402,32 @@ def _pb_percentile_static(pb: float, index_key: str | None) -> float:
     return round(50 + (pb - mean_pb) / (max_pb - mean_pb) * 45, 1)
 
 
+# ─── 综合评分（参考TSS四阶段理论）────────────────
+
+def calc_composite_score(pe_pct, drawdown_pct, div_yield) -> float | None:
+    """
+    综合评分 0-10：PE分位(0-5) + 最大回撤(0-3) + 股息率(0-2)
+    PE分位用幂函数非线性放大，极低PE奖励更多；阈值参考TSS 7.5分主升浪线
+    """
+    if pe_pct is None:
+        return None
+    pe_norm   = max(0.0, (100.0 - float(pe_pct))) / 100.0
+    pe_score  = 5.0 * (pe_norm ** 1.3)                          # 0-5，非线性
+    dd_score  = 3.0 * min(float(drawdown_pct or 0), 60.0) / 60.0  # 0-3
+    div_score = 2.0 * min(float(div_yield or 0), 5.0) / 5.0       # 0-2
+    return round(min(pe_score + dd_score + div_score, 10.0), 1)
+
+
+def phase_from_score(score) -> tuple[str, str]:
+    """四阶段标签（label, hex_color）"""
+    if score is None:
+        return "–", "#6b7280"
+    if score >= 7.5: return "🔥 主升浪候选", "#dc2626"
+    if score >= 5.5: return "🎯 布局时机",   "#22c55e"
+    if score >= 3.5: return "👁 持仓观察",   "#f59e0b"
+    return             "⚠️ 谨慎回避",        "#6b7280"
+
+
 # ═══════════════════════════════════════════════
 # 数据管道
 # ═══════════════════════════════════════════════
@@ -547,7 +573,9 @@ def enrich_valuation(record: dict, hist_pe_map: dict,
         r["valuation_status"] = "高估"
         r["status_color"] = "red"
 
-    r["drawdown_pct"] = (drawdown_map.get(index_key) if (drawdown_map and index_key) else None)
+    r["drawdown_pct"]    = (drawdown_map.get(index_key) if (drawdown_map and index_key) else None)
+    r["composite_score"] = calc_composite_score(r.get("proxy_pct"), r["drawdown_pct"], r.get("div_yield"))
+    r["phase_label"], r["phase_color"] = phase_from_score(r["composite_score"])
     return r
 
 
@@ -584,6 +612,18 @@ def percentile_bar(label: str, value: float, pct: float, unit: str = "x", note: 
         <div style="background:{color};width:{min(pct,100):.0f}%;height:6px;border-radius:4px"></div>
       </div>
     </div>""", unsafe_allow_html=True)
+
+
+def score_badge(r: dict) -> str:
+    """综合评分 + 四阶段标签（空心边框风格，区别于实心的 status_badge）"""
+    score = r.get("composite_score")
+    label, color = phase_from_score(score)
+    score_str = f"{score:.1f}" if score is not None else "–"
+    return (
+        f'<span style="border:1.5px solid {color};color:{color};padding:1px 9px;'
+        f'border-radius:12px;font-size:0.78em;font-weight:700">'
+        f'{label}&nbsp;{score_str}分</span>'
+    )
 
 
 def drawdown_bar(value: float):
@@ -815,7 +855,7 @@ def render_etf_card(r: dict, all_records: list, tab_name: str = "全部"):
         st.markdown(
             f"### {r['name']} "
             f"<span style='color:#6b7280;font-size:0.85em'>{r['code']}</span> "
-            f"{status_badge(r['valuation_status'])}",
+            f"{status_badge(r['valuation_status'])} {score_badge(r)}",
             unsafe_allow_html=True)
         st.caption(
             f"发行人：{r['issuer']} | 规模：{r['scale']:.0f}亿 | "
@@ -864,6 +904,52 @@ def render_etf_card(r: dict, all_records: list, tab_name: str = "全部"):
 # ═══════════════════════════════════════════════
 # 比较图表
 # ═══════════════════════════════════════════════
+
+def render_score_chart(records: list[dict]):
+    """综合评分排名柱状图，带四阶段分界线"""
+    recs = sorted(
+        [r for r in records if r.get("composite_score") is not None],
+        key=lambda x: -(x["composite_score"] or 0)
+    )
+    if not recs:
+        st.info("无综合评分数据。")
+        return
+    names  = [r["name"][:12] + "…" if len(r["name"]) > 12 else r["name"] for r in recs]
+    scores = [r["composite_score"] for r in recs]
+    colors = [r.get("phase_color", "#6b7280") for r in recs]
+
+    fig = go.Figure(go.Bar(
+        x=names, y=scores,
+        marker_color=colors,
+        text=[f"{s:.1f}" for s in scores],
+        textposition="outside",
+    ))
+    for y, label, c in [
+        (7.5, "主升浪候选 7.5", "#dc2626"),
+        (5.5, "布局时机 5.5",   "#22c55e"),
+        (3.5, "持仓观察 3.5",   "#f59e0b"),
+    ]:
+        fig.add_hline(y=y, line_dash="dash", line_color=c, line_width=1.2,
+                      annotation_text=label, annotation_position="right",
+                      annotation_font_color=c, annotation_font_size=11)
+    fig.update_layout(
+        **_CHART_LAYOUT,
+        title="综合评分排名（PE分位↑ + 最大回撤↑ + 股息率↑，满分10分）",
+        yaxis=dict(range=[0, 11.5], title="综合评分（分）",
+                   gridcolor="rgba(255,255,255,0.08)"),
+        xaxis=dict(gridcolor="rgba(255,255,255,0.08)"),
+        xaxis_tickangle=-30, height=440,
+        margin=dict(t=80, b=80, r=130),
+    )
+    st.plotly_chart(fig, use_container_width=True, key="score_chart")
+
+    # 评分说明
+    st.caption(
+        "**评分构成**：PE历史百分位（0-5分，越低越高，非线性）"
+        " + 10年最大回撤（0-3分，跌幅越大弹性越强）"
+        " + 股息率（0-2分，≥5%满分）"
+    )
+
 
 def render_comparison_chart(records: list[dict]):
     recs = [r for r in records if r.get("proxy_pct") is not None]
@@ -985,12 +1071,12 @@ def render_category_summary(records: list[dict]):
 
 
 def render_highlights(records: list[dict]):
-    """今日看点：估值最低Top3 + 深度回撤Top3"""
-    with_pct = [r for r in records if r.get("proxy_pct") is not None]
-    if not with_pct:
+    """今日看点：综合评分Top3 + 深度回撤Top3"""
+    with_score = [r for r in records if r.get("composite_score") is not None]
+    if not with_score:
         return
 
-    top3_value    = sorted(with_pct, key=lambda x: x["proxy_pct"])[:3]
+    top3_score    = sorted(with_score, key=lambda x: -(x["composite_score"] or 0))[:3]
     with_drawdown = [r for r in records if r.get("drawdown_pct") is not None]
     top3_drawdown = sorted(with_drawdown, key=lambda x: -x["drawdown_pct"])[:3]
 
@@ -1008,28 +1094,28 @@ def render_highlights(records: list[dict]):
         )
 
     with col_l:
-        st.markdown("**🎯 估值最低 Top3**（PE历史百分位最低）")
+        st.markdown("**🏆 综合评分 Top3**（PE分位 + 回撤 + 股息率）")
         parts = []
-        for i, r in enumerate(top3_value, 1):
-            pct   = r["proxy_pct"]
-            color = "#22c55e" if pct < 30 else "#f97316"
-            dd    = r.get("drawdown_pct")
-            extra = f"  |  距高点 ↓{dd:.0f}%" if dd is not None else ""
+        for i, r in enumerate(top3_score, 1):
+            score = r["composite_score"]
+            label, color = phase_from_score(score)
+            pct = r.get("proxy_pct")
+            pct_str = f"PE分位{pct:.0f}%  " if pct is not None else ""
             parts.append(_item(i, r["name"],
-                               f"PE分位 {pct:.0f}%{extra}", color,
-                               f"{r['index']} · {r['issuer']}", color))
+                               f"{label}  {score:.1f}分", color,
+                               f"{pct_str}{r['index']} · {r['issuer']}", color))
         st.markdown("".join(parts), unsafe_allow_html=True)
 
     with col_r:
         if top3_drawdown:
-            st.markdown("**📉 深度回撤 Top3**（距10年最高点跌幅最大）")
+            st.markdown("**📉 深度回撤 Top3**（10年最大跌幅，历史弹性最强）")
             parts = []
             for i, r in enumerate(top3_drawdown, 1):
-                dd  = r["drawdown_pct"]
-                pct = r.get("proxy_pct")
-                sub = f"PE分位 {pct:.0f}%  ·  " if pct is not None else ""
+                dd    = r["drawdown_pct"]
+                score = r.get("composite_score")
+                sub   = f"评分{score:.1f}分  ·  " if score is not None else ""
                 parts.append(_item(i, r["name"],
-                                   f"↓ {dd:.0f}%  回撤幅度", "#3b82f6",
+                                   f"↓ {dd:.0f}%  历史最大回撤", "#3b82f6",
                                    f"{sub}{r['index']} · {r['issuer']}", "#3b82f6"))
             st.markdown("".join(parts), unsafe_allow_html=True)
         else:
@@ -1139,7 +1225,9 @@ def main():
 
     display_records = [r for r in enriched if passes_filter(r)]
     display_records.sort(key=lambda x: (
-        x["proxy_pct"] is None, x["proxy_pct"] if x["proxy_pct"] is not None else 100))
+        x.get("composite_score") is None,
+        -(x.get("composite_score") or 0)
+    ))
 
     # ── 统计摘要 ─────────────────────────────────
     total      = len(enriched)
@@ -1209,13 +1297,15 @@ def main():
                     render_etf_card(r, enriched, tab_name=tab_name)
 
                 if tab_recs:
-                    st.subheader("📉 估值百分位横向对比")
-                    t1, t2, t3 = st.tabs(["柱状图：PE/PB分位","散点图：分位 vs 股息率","估值地图"])
+                    st.subheader("📊 横向对比分析")
+                    t1, t2, t3, t4 = st.tabs(["综合评分排名", "PE/PB分位对比", "分位 vs 股息率", "估值地图"])
                     with t1:
-                        render_comparison_chart(tab_recs)
+                        render_score_chart(tab_recs)
                     with t2:
-                        render_scatter_chart(tab_recs)
+                        render_comparison_chart(tab_recs)
                     with t3:
+                        render_scatter_chart(tab_recs)
+                    with t4:
                         render_treemap(enriched)
             else:
                 if not tab_recs:
@@ -1228,7 +1318,7 @@ def main():
     st.divider()
     st.caption(
         "⚠️ 本工具仅供学习研究，不构成投资建议。"
-        " | v3.4 数据源：中证指数官网（8指数）+ 蛋卷API（创业板指）| 回撤：yfinance | 无真实数据的ETF不展示"
+        " | v3.5 综合评分（TSS四阶段）+ 数据源：中证官网 + 蛋卷API | 回撤：yfinance"
         f" | 渲染时间：{datetime.now().strftime('%H:%M:%S')}"
     )
 
