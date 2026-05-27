@@ -1,10 +1,10 @@
 """
-A股ETF低估值筛选器 v3.2
-PE数据来源：中证指数官网 indexCsiDsPe API（各指数专属PE历史，实时）
-- 接口：https://www.csindex.com.cn/csindex-home/perf/indexCsiDsPe?indexCode=XXXXXX
-- 支持：沪深300/中证500/中证1000/上证50/中证A500/科创50/中证红利/上证红利
-- 不支持：创业板指/央企红利 → 静态PE + 历史均值区间估算（离线）
-- 历史百分位：近5年（约1250个交易日）
+A股ETF低估值筛选器 v3.4
+PE数据来源（三层）：
+1. 中证指数官网 indexCsiDsPe API（沪深300/中证500/中证1000/上证50/中证A500/科创50/中证红利/上证红利）
+2. 蛋卷估值 API danjuanfunds.com/djapi/index_eva/dj（创业板指，直接返回pe_percentile）
+3. 无真实数据的指数 → 该ETF不展示（宁缺毋滥）
+回撤数据：yfinance 10年 ETF 代理价格，计算历史最大峰谷回撤
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ st.set_page_config(
 ISSUERS = ["华夏", "易方达", "南方", "嘉实", "博时", "广发", "工银瑞信", "建信", "招商", "汇添富"]
 ISSUERS_EXTENDED = ISSUERS + ["华安", "富国", "银华", "景顺长城"]
 
-SOURCE_COLORS = {"实时": "#22c55e", "离线": "#f97316", "无数据": "#6b7280"}
+SOURCE_COLORS = {"实时": "#22c55e", "蛋卷": "#3b82f6", "离线": "#f97316", "无数据": "#6b7280"}
 
 # 中证指数官网 indexCsiDsPe API 代码映射
 # 不在此表中的指数（创业板指/央企红利）无专属数据，走静态估算
@@ -47,10 +47,34 @@ CSINDEX_CODE_MAP: dict[str, str] = {
     "上证红利":  "000015",
 }
 
+# yfinance ETF代理 ticker（用于10年最大回撤计算）
+INDEX_TICKER_MAP: dict[str, str] = {
+    "沪深300":  "510300.SS",
+    "中证500":  "510500.SS",
+    "中证1000": "512100.SS",
+    "上证50":   "510050.SS",
+    "中证A500": "159338.SZ",
+    "科创50":   "588000.SS",
+    "中证红利": "515080.SS",
+    "上证红利": "510880.SS",
+    "创业板指": "159915.SZ",
+}
+
 _CSINDEX_HEADERS = {
     "Referer":    "https://www.csindex.com.cn",
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
     "Accept":     "application/json, text/plain, */*",
+}
+
+_DANJUAN_URL = "https://danjuanfunds.com/djapi/index_eva/dj"
+_DANJUAN_HEADERS = {
+    "Referer":    "https://danjuanfunds.com",
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    "Accept":     "application/json, text/plain, */*",
+}
+# 蛋卷支持的指数：csindex不支持但蛋卷有数据（index_key → danjuan index_code）
+DANJUAN_INDEX_CODES: dict[str, str] = {
+    "创业板指": "SZ399006",
 }
 
 HIST_PE_MEAN = {
@@ -274,6 +298,41 @@ def _fetch_csindex_pe(index_key: str) -> tuple:
         return [], [], str(e)
 
 
+@st.cache_data(ttl=86400)
+def _fetch_price_drawdown(index_key: str) -> float | None:
+    """10年最大回撤（绝对值），via yfinance ETF代理"""
+    ticker = INDEX_TICKER_MAP.get(index_key)
+    if not ticker:
+        return None
+    try:
+        import yfinance as yf
+        df = yf.download(ticker, period="10y", auto_adjust=True, progress=False)
+        if df.empty:
+            return None
+        prices = df["Close"]
+        if hasattr(prices, "columns"):       # MultiIndex guard (newer yfinance)
+            prices = prices.iloc[:, 0]
+        rolling_max = prices.cummax()
+        dd = (prices - rolling_max) / rolling_max
+        return round(abs(float(dd.min())) * 100, 1)
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=86400)
+def _fetch_danjuan_data() -> dict:
+    """蛋卷估值API，返回 {index_code: record} 字典，pe_percentile 为 0-1 小数"""
+    try:
+        resp = requests.get(_DANJUAN_URL, headers=_DANJUAN_HEADERS, timeout=12)
+        body = resp.json()
+        items = (body.get("data") or {}).get("items") or body.get("data") or []
+        if not isinstance(items, list):
+            return {}
+        return {item["index_code"]: item for item in items if item.get("index_code")}
+    except Exception:
+        return {}
+
+
 def get_index_pe_series(index_name: str) -> tuple:
     """
     返回 (dates, values, source, note)，日期升序，values[-1]=最新值。
@@ -376,12 +435,14 @@ def apply_filters(records: list[dict], min_scale: float, min_years: float,
     return filtered
 
 
-def enrich_valuation(record: dict, hist_pe_map: dict) -> dict:
+def enrich_valuation(record: dict, hist_pe_map: dict,
+                     drawdown_map: dict | None = None,
+                     danjuan_map: dict | None = None) -> dict:
     """
-    PE数据策略（诚实分层）：
-    - 沪深300/上证50/A500：akshare实时市场PE序列，当前PE=series[-1]，来源="实时"
-    - 其他所有指数：FALLBACK静态PE（如创业板38x），百分位用_pe_percentile_static估算，来源="离线"
-    东财push2 API对指数返回0，不使用。
+    PE数据策略（三层）：
+    1. csindex实时：沪深300/中证500/中证1000/上证50/中证A500/科创50/中证红利/上证红利
+    2. 蛋卷实时：创业板指（pe_percentile直接使用，×100转为百分制）
+    3. 无数据：display_source="离线"，调用方负责过滤不展示
     """
     r = dict(record)
     index = r.get("index", "")
@@ -394,10 +455,10 @@ def enrich_valuation(record: dict, hist_pe_map: dict) -> dict:
     r["pe_hist_source"] = hist_source
 
     if series and hist_source == "实时":
-        # 宽基实时路径：PE = series 最新值，百分位 = 历史真实计算
+        # 层1：csindex实时路径
         valid_time = [x for x in series if x and x > 0]
         valid_sorted = sorted(valid_time)
-        pe = valid_time[-1]   # series已升序，最后一条=最新
+        pe = valid_time[-1]
         r["pe"] = pe
         r["pe_source"] = "实时"
         r["pe_pct"] = calc_percentile(pe, valid_sorted)
@@ -408,9 +469,37 @@ def enrich_valuation(record: dict, hist_pe_map: dict) -> dict:
         r["display_source"] = "实时"
         r["use_pb_proxy"] = False
         r["proxy_pct"] = r["pe_pct"]
+
+    elif danjuan_map and index_key in danjuan_map:
+        # 层2：蛋卷实时路径（pe_percentile 是 0-1 小数）
+        dj  = danjuan_map[index_key]
+        pe  = float(dj["pe"])  if dj.get("pe")  else None
+        dj_pe_pct = float(dj["pe_percentile"]) if dj.get("pe_percentile") else None
+        r["pe"] = pe
+        r["pe_source"] = "蛋卷"
+        r["pe_pct"] = round(dj_pe_pct * 100, 1) if dj_pe_pct is not None else None
+        r["pe_mean"] = HIST_PE_MEAN.get(index_key, 15.0) if index_key else 15.0
+        r["pe_min"]  = HIST_PE_MIN.get(index_key, 10.0)  if index_key else 10.0
+        r["pe_series_dates"]  = []
+        r["pe_series_values"] = []
+        r["display_source"]  = "蛋卷"
+        r["pe_hist_source"]  = "蛋卷"
+        r["pe_hist_note"]    = "PE百分位来源：蛋卷估值，无历史走势图"
+        if pe and pe > 0 and r["pe_pct"] is not None:
+            r["use_pb_proxy"] = False
+            r["proxy_pct"] = r["pe_pct"]
+        else:
+            r["use_pb_proxy"] = True
+            r["proxy_pct"] = None
+        # 覆盖 pb / div_yield（蛋卷数据更准）
+        if dj.get("pb") and float(dj["pb"]) > 0:
+            r["pb"] = float(dj["pb"])
+        if dj.get("yeild") and float(dj["yeild"]) > 0:
+            r["div_yield"] = round(float(dj["yeild"]) * 100, 2)
+
     else:
-        # 静态离线路径：PE = FALLBACK静态值，百分位 = 历史均值区间估算
-        pe = r.get("pe")   # 保留FALLBACK原始PE（如创业板=38x）
+        # 层3：无真实数据 → 离线标记（调用方过滤）
+        pe = r.get("pe")
         r["pe"] = pe
         r["pe_source"] = "离线"
         r["pe_pct"] = _pe_percentile_static(pe, index_key)
@@ -423,9 +512,8 @@ def enrich_valuation(record: dict, hist_pe_map: dict) -> dict:
             r["use_pb_proxy"] = False
             r["proxy_pct"] = r["pe_pct"]
         else:
-            # 连静态PE都没有 → PB百分位代理
             r["use_pb_proxy"] = True
-            r["proxy_pct"] = None   # 下面填入
+            r["proxy_pct"] = None
 
     pe_eff = r["pe"]
     r["pe_vs_mean_pct"] = round((pe_eff - r["pe_mean"]) / r["pe_mean"] * 100, 1) if (pe_eff and r["pe_mean"]) else 0.0
@@ -459,6 +547,7 @@ def enrich_valuation(record: dict, hist_pe_map: dict) -> dict:
         r["valuation_status"] = "高估"
         r["status_color"] = "red"
 
+    r["drawdown_pct"] = (drawdown_map.get(index_key) if (drawdown_map and index_key) else None)
     return r
 
 
@@ -468,7 +557,7 @@ def enrich_valuation(record: dict, hist_pe_map: dict) -> dict:
 
 def source_badge(source: str) -> str:
     color = SOURCE_COLORS.get(source, "#6b7280")
-    labels = {"实时": "实时", "东财": "东财", "离线": "离线", "无数据": "无数据"}
+    labels = {"实时": "实时", "蛋卷": "蛋卷", "东财": "东财", "离线": "离线", "无数据": "无数据"}
     label = labels.get(source, source)
     return (f'<span style="background:{color};color:white;padding:1px 8px;'
             f'border-radius:10px;font-size:0.72em;font-weight:700">{label}</span>')
@@ -493,6 +582,20 @@ def percentile_bar(label: str, value: float, pct: float, unit: str = "x", note: 
       </div>
       <div style="background:#e5e7eb;border-radius:4px;height:6px">
         <div style="background:{color};width:{min(pct,100):.0f}%;height:6px;border-radius:4px"></div>
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+
+def drawdown_bar(value: float):
+    """蓝色进度条：距10年最高点的价格回撤"""
+    st.markdown(f"""
+    <div style="margin-bottom:8px">
+      <div style="display:flex;justify-content:space-between;margin-bottom:2px">
+        <span style="font-weight:600">10年最大回撤</span>
+        <span style="color:#3b82f6;font-size:0.85em">↓{value:.1f}%</span>
+      </div>
+      <div style="background:#e5e7eb;border-radius:4px;height:6px">
+        <div style="background:#3b82f6;width:{min(value,100):.0f}%;height:6px;border-radius:4px"></div>
       </div>
     </div>""", unsafe_allow_html=True)
 
@@ -723,7 +826,10 @@ def render_etf_card(r: dict, all_records: list, tab_name: str = "全部"):
             f"<div style='text-align:right;margin-top:8px'>{source_badge(disp_src)}</div>",
             unsafe_allow_html=True)
 
-    c1, c2, c3 = st.columns(3)
+    drawdown = r.get("drawdown_pct")
+    _cols = st.columns(4) if drawdown is not None else st.columns(3)
+    c1, c2, c3 = _cols[0], _cols[1], _cols[2]
+
     with c1:
         pct = r.get("proxy_pct")
         if pct is not None:
@@ -742,6 +848,9 @@ def render_etf_card(r: dict, all_records: list, tab_name: str = "全部"):
     with c3:
         st.metric("股息率", f"{r['div_yield']:.1f}%",
                   delta=f"vs均值{r['div_yield_mean']:.1f}%", delta_color="normal")
+    if drawdown is not None:
+        with _cols[3]:
+            drawdown_bar(drawdown)
 
     _kp = f"{r['code']}_{tab_name}"
     with st.expander("📈 为什么说它处于历史低位？"):
@@ -875,6 +984,61 @@ def render_category_summary(records: list[dict]):
         st.caption(f"另有 {nope} 只ETF暂无PE/PB历史数据，不计入分位统计。")
 
 
+def render_highlights(records: list[dict]):
+    """今日看点：估值最低Top3 + 深度回撤Top3"""
+    with_pct = [r for r in records if r.get("proxy_pct") is not None]
+    if not with_pct:
+        return
+
+    top3_value    = sorted(with_pct, key=lambda x: x["proxy_pct"])[:3]
+    with_drawdown = [r for r in records if r.get("drawdown_pct") is not None]
+    top3_drawdown = sorted(with_drawdown, key=lambda x: -x["drawdown_pct"])[:3]
+
+    st.subheader("🔍 今日看点")
+    col_l, col_r = st.columns(2)
+
+    def _item(rank, name, main_line, main_color, sub_line, border):
+        return (
+            f'<div style="padding:10px 14px;margin:4px 0;border-left:3px solid {border};'
+            f'background:rgba(255,255,255,0.04);border-radius:6px">'
+            f'<div style="font-weight:600;font-size:0.95em">#{rank} {name[:16]}</div>'
+            f'<div style="color:{main_color};font-size:0.88em;margin-top:2px">{main_line}</div>'
+            f'<div style="color:#9ca3af;font-size:0.78em">{sub_line}</div>'
+            f'</div>'
+        )
+
+    with col_l:
+        st.markdown("**🎯 估值最低 Top3**（PE历史百分位最低）")
+        parts = []
+        for i, r in enumerate(top3_value, 1):
+            pct   = r["proxy_pct"]
+            color = "#22c55e" if pct < 30 else "#f97316"
+            dd    = r.get("drawdown_pct")
+            extra = f"  |  距高点 ↓{dd:.0f}%" if dd is not None else ""
+            parts.append(_item(i, r["name"],
+                               f"PE分位 {pct:.0f}%{extra}", color,
+                               f"{r['index']} · {r['issuer']}", color))
+        st.markdown("".join(parts), unsafe_allow_html=True)
+
+    with col_r:
+        if top3_drawdown:
+            st.markdown("**📉 深度回撤 Top3**（距10年最高点跌幅最大）")
+            parts = []
+            for i, r in enumerate(top3_drawdown, 1):
+                dd  = r["drawdown_pct"]
+                pct = r.get("proxy_pct")
+                sub = f"PE分位 {pct:.0f}%  ·  " if pct is not None else ""
+                parts.append(_item(i, r["name"],
+                                   f"↓ {dd:.0f}%  回撤幅度", "#3b82f6",
+                                   f"{sub}{r['index']} · {r['issuer']}", "#3b82f6"))
+            st.markdown("".join(parts), unsafe_allow_html=True)
+        else:
+            st.markdown("**📉 回撤数据**")
+            st.caption("价格历史加载中，刷新页面后可查看。")
+
+    st.divider()
+
+
 # ═══════════════════════════════════════════════
 # 主程序
 # ═══════════════════════════════════════════════
@@ -901,7 +1065,7 @@ def main():
         show_all_iss  = st.checkbox("不限发行人（含非国家队）", value=False)
         include_ind   = st.checkbox("包含行业ETF（规模≥20亿，成立≥2年）", value=False)
         st.divider()
-        if st.button("🔄 刷新数据", help="清除缓存重新拉取akshare历史PE（约12秒）"):
+        if st.button("🔄 刷新数据", help="清除缓存重新拉取PE/价格历史（约15秒）"):
             st.cache_data.clear()
             st.rerun()
         diag_expander = st.expander("🔍 数据诊断", expanded=False)
@@ -925,28 +1089,44 @@ def main():
         if k:
             unique_keys.add(k)
 
-    hist_pe_map: dict[str, tuple] = {}
-    with st.spinner("正在加载市场PE历史数据…"):
+    hist_pe_map:  dict[str, tuple]       = {}
+    drawdown_map: dict[str, float | None] = {}
+    with st.spinner("正在加载市场数据（PE历史 + 价格回撤）…"):
         for k in unique_keys:
-            hist_pe_map[k] = get_index_pe_series(k)
+            hist_pe_map[k]  = get_index_pe_series(k)
+            drawdown_map[k] = _fetch_price_drawdown(k)
 
-    enriched = [enrich_valuation(r, hist_pe_map) for r in filtered]
+    # 蛋卷API：为csindex不支持的指数补充pe_percentile
+    danjuan_raw = _fetch_danjuan_data()
+    danjuan_map = {
+        key: danjuan_raw[code]
+        for key, code in DANJUAN_INDEX_CODES.items()
+        if code in danjuan_raw
+    }
+
+    enriched = [enrich_valuation(r, hist_pe_map, drawdown_map, danjuan_map) for r in filtered]
+    # 只展示有真实数据（实时/蛋卷）的ETF，宁缺毋滥
+    enriched = [r for r in enriched if r.get("display_source") != "离线"]
 
     # ── 数据来源状态提示 ─────────────────────────
     has_live = any(src == "实时" for _, _, src, _ in hist_pe_map.values())
-    no_data_keys = [k for k, (_, _, src, _) in hist_pe_map.items() if src != "实时"]
     if not has_live:
         st.error("🔴 **无法连接中证指数官网**，PE历史数据获取失败。请检查网络或点击「🔄 刷新数据」。")
-    elif no_data_keys:
-        st.info(f"ℹ️ 以下指数官网不提供历史PE，改用静态估算（离线）：{', '.join(no_data_keys)}")
+    if not danjuan_raw:
+        st.warning("⚠️ 蛋卷API不可用，创业板指ETF暂不展示。")
 
     # ── 图例 ────────────────────────────────────
     legend_html = " &nbsp; ".join(
         f'{source_badge(s)} <span style="font-size:0.8em">{d}</span>'
-        for s, d in [("实时","中证指数官网实时PE"), ("离线","无API支持，静态均值估算")]
+        for s, d in [
+            ("实时", "中证指数官网实时PE"),
+            ("蛋卷", "蛋卷估值API（pe_percentile）"),
+        ]
     )
     st.markdown(f"<div style='margin-bottom:8px'>{legend_html}</div>",
                 unsafe_allow_html=True)
+
+    render_highlights(enriched)
 
     # ── 二次过滤 ─────────────────────────────────
     def passes_filter(r):
@@ -962,22 +1142,19 @@ def main():
         x["proxy_pct"] is None, x["proxy_pct"] if x["proxy_pct"] is not None else 100))
 
     # ── 统计摘要 ─────────────────────────────────
-    total   = len(enriched)
-    low_n   = sum(1 for r in enriched if r["valuation_status"] == "低估")
-    mid_n   = sum(1 for r in enriched if r["valuation_status"] == "适中")
-    high_n  = sum(1 for r in enriched if r["valuation_status"] == "高估")
-    nope_n  = sum(1 for r in enriched if r["valuation_status"] == "无PE数据")
-    live_n  = sum(1 for r in enriched if r.get("display_source") == "实时")
+    total      = len(enriched)
+    low_n      = sum(1 for r in enriched if r["valuation_status"] == "低估")
+    mid_n      = sum(1 for r in enriched if r["valuation_status"] == "适中")
+    high_n     = sum(1 for r in enriched if r["valuation_status"] == "高估")
+    danjuan_n  = sum(1 for r in enriched if r.get("display_source") == "蛋卷")
 
     mc = st.columns(6)
-    mc[0].metric("通过基础筛选", total, help="规模≥下限+成立≥年限+发行人匹配")
+    mc[0].metric("有效ETF（实时数据）", total, help="已过滤无真实数据的ETF")
     mc[1].metric("🟢 低估", low_n,  help="PE历史百分位 < 30%")
     mc[2].metric("🟡 适中", mid_n)
     mc[3].metric("🔴 高估", high_n)
     mc[4].metric("当前展示", len(display_records))
-    mc[5].metric("实时数据", live_n)
-    if nope_n:
-        st.caption(f"ℹ️ {nope_n} 只ETF暂无历史PE数据，不计入低/高估统计（改用PB代理或显示N/A）。")
+    mc[5].metric("蛋卷来源", danjuan_n, help="创业板指等csindex不支持的指数由蛋卷API提供")
 
     # ── 异常检测：不同指数的实时ETF PE值完全相同（说明共用了错误序列）──
     live_recs = [r for r in enriched if r.get("display_source") == "实时" and r.get("pe")]
@@ -1051,7 +1228,7 @@ def main():
     st.divider()
     st.caption(
         "⚠️ 本工具仅供学习研究，不构成投资建议。"
-        " | v3.2 数据源：中证指数官网（8指数实时PE）+ 静态估算（创业板指/央企红利）"
+        " | v3.4 数据源：中证指数官网（8指数）+ 蛋卷API（创业板指）| 回撤：yfinance | 无真实数据的ETF不展示"
         f" | 渲染时间：{datetime.now().strftime('%H:%M:%S')}"
     )
 
